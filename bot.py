@@ -6,7 +6,7 @@ Features:
   - Members register their TikTok with:  !addtiktok @YourHandle
   - !removetiktok removes your own; staff: !removetiktok @Handle removes anyone.
   - !tiktoklist shows who is being watched.
-  - Checks every 3 minutes; when someone goes live it posts an alert (@everyone only for handles in everyone_ping_handles)
+  - Checks every 30 seconds; when someone goes live it posts an alert (@everyone only for handles in everyone_ping_handles)
     with the live link in the going-live channel. One alert per live
     (30-minute cooldown + flap guard so repeats don't spam).
   - The watch list is stored in a pinned do-not-delete bot message in the
@@ -237,11 +237,11 @@ async def tiktok_watch_loop():
             except Exception as e:
                 print(f"[tiktok] failed to post live alert for {handle}: {e}")
         elif handle in live_now:
-            # TikTok checks flap; require 3 not-live checks in a row
+            # TikTok checks flap; require ~9 min of not-live checks in a row
             # before treating the live as over, so one bad check
             # doesn't trigger a repeat alert.
             offline_streak[handle] = offline_streak.get(handle, 0) + 1
-            if offline_streak[handle] >= 3:
+            if offline_streak[handle] >= 18:
                 live_now.discard(handle)
                 offline_streak[handle] = 0
                 print(f"[tiktok] {handle} is no longer live")
@@ -356,6 +356,10 @@ def _start_keep_alive():
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
