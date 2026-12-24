@@ -83,6 +83,7 @@ async def on_ready():
         print(f"[bot] in server: {guild.name} ({guild.id})", flush=True)
         if not GUILD_NAME or guild.name == GUILD_NAME:
             await load_handles_from_discord(guild)
+            await ensure_commands_post(guild)
     if not tiktok_watch_loop.is_running():
         tiktok_watch_loop.start()
 
@@ -315,6 +316,33 @@ async def on_message(message):
             lines.append(f"• {name} → @{h}")
         await message.reply("**Watched TikTok handles:**\n" + "\n".join(lines))
 
+
+
+COMMANDS_MARKER = "STRAWBERRY_MINION_COMMANDS"
+COMMANDS_TEXT = (
+    "🍓 **STRAWBERRY MINION COMMANDS**\n\n"
+    "`!addtiktok @Handle` — watch a TikTok and post in #tiktok when it goes live\n"
+    "`!removetiktok` — stop watching your TikTok (Moderator: `!removetiktok @Handle` removes anyone)\n"
+    "`!tiktoklist` — see who's being watched\n\n"
+    "📌 Don't delete her TikTok watch list message — that's her memory.\n"
+    f"`{COMMANDS_MARKER}`"
+)
+
+
+async def ensure_commands_post(guild):
+    """Post the commands list in #bot-commands if it is not there yet."""
+    try:
+        channel = find_channel(guild, COMMANDS_CHANNEL_ENDSWITH)
+        if channel is None:
+            print("[commands] bot-commands channel not found or not visible")
+            return
+        async for msg in channel.history(limit=50):
+            if msg.author == bot.user and COMMANDS_MARKER in msg.content:
+                return
+        await channel.send(COMMANDS_TEXT)
+        print(f"[commands] posted commands list in #{channel.name}")
+    except Exception as e:
+        print(f"[commands] could not post commands list: {e}")
 
 
 # ------------------------------------------------------------- keep-alive ---
