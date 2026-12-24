@@ -6,7 +6,7 @@ Features:
   - Members register their TikTok with:  !addtiktok @YourHandle
   - !removetiktok removes your own; staff: !removetiktok @Handle removes anyone.
   - !tiktoklist shows who is being watched.
-  - Checks every 3 minutes; when someone goes live it posts a no-ping alert
+  - Checks every 3 minutes; when someone goes live it posts an @everyone alert
     with the live link in the going-live channel. One alert per live
     (30-minute cooldown + flap guard so repeats don't spam).
   - The watch list is stored in a pinned do-not-delete bot message in the
@@ -220,12 +220,12 @@ async def tiktok_watch_loop():
             if time.time() - last_alert_at.get(handle, 0) < ALERT_COOLDOWN_SECONDS:
                 live_now.add(handle)  # already alerted recently; don't spam
                 continue
-            who = f"@{handle}"  # plain username, never ping anyone
+            who = f"@{handle}"  # plain username; @everyone does the pinging
             try:
                 await channel.send(
-                    f"🚀 {who} is **LIVE on TikTok** right now — go tap the screen and share!\n"
+                    f"@everyone 🚀 {who} is **LIVE on TikTok** right now — go tap the screen and share!\n"
                     f"https://www.tiktok.com/@{handle}/live",
-                    allowed_mentions=discord.AllowedMentions.none(),
+                    allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False),
                 )
                 live_now.add(handle)
                 last_alert_at[handle] = time.time()
