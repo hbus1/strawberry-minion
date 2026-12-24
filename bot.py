@@ -7,6 +7,7 @@ Features:
   - !removetiktok removes your own; staff: !removetiktok @Handle removes anyone.
   - !tiktoklist shows who is being watched.
   - Checks every 30 seconds; when someone goes live it posts an alert (@everyone only for handles in everyone_ping_handles)
+  - Handles in everyone_ping_handles also get new-post alerts (@everyone, direct link to the video)
     with the live link in the going-live channel. One alert per live
     (30-minute cooldown + flap guard so repeats don't spam).
   - The watch list is stored in a pinned do-not-delete bot message in the
@@ -23,6 +24,7 @@ import json
 import os
 import re
 import time
+import urllib.request
 from pathlib import Path
 
 import discord
@@ -53,6 +55,7 @@ STAFF_ROLE_NAME = CONFIG.get("staff_role_name", "Lab Mods")
 # Only these handles ping @everyone; everyone else posts quietly.
 EVERYONE_PING_HANDLES = {h.lower().lstrip("@") for h in CONFIG.get("everyone_ping_handles", [])}
 TIKTOK_POLL_SECONDS = int(CONFIG.get("tiktok_poll_seconds", 180))
+POST_POLL_SECONDS = int(CONFIG.get("post_poll_seconds", 300))
 
 # ------------------------------------------------------------------ bot -----
 
@@ -66,6 +69,7 @@ handles = load_json(HANDLES_PATH, {})      # {"discord_user_id": "tiktok_handle"
 live_now = set()                           # handles currently known to be live
 last_alert_at = {}                         # handle -> epoch of last alert (anti-spam)
 offline_streak = {}                        # handle -> consecutive not-live checks
+post_video_counts = {}                     # handle -> last seen video count (post alerts)
 ALERT_COOLDOWN_SECONDS = 1800              # min 30 min between alerts per handle
 
 
@@ -86,6 +90,8 @@ async def on_ready():
             await ensure_commands_post(guild)
     if not tiktok_watch_loop.is_running():
         tiktok_watch_loop.start()
+    if not post_watch_loop.is_running():
+        post_watch_loop.start()
 
 
 # ------------------------------------------- persistent handle storage ----
@@ -248,6 +254,90 @@ async def tiktok_watch_loop():
 
 
 
+
+# ------------------------------------------------------------ post checks ---
+def fetch_video_count(handle):
+    """Public video count from the profile page, or None if it fails."""
+    req = urllib.request.Request(
+        f"https://www.tiktok.com/@{handle}",
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                               "AppleWebKit/537.36 Chrome/131 Safari/537.36",
+                 "Accept-Language": "en-US"})
+    html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
+    m = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+                  html, re.S)
+    if not m:
+        return None
+    data = json.loads(m.group(1))
+    stats = (data["__DEFAULT_SCOPE__"]["webapp.user-detail"]
+             ["userInfo"]["stats"])
+    return int(stats["videoCount"])
+
+
+def fetch_latest_video_url(handle):
+    """Direct link to the newest video, via TikTok's public embed page.
+
+    The profile page hides the video list, but the embed page lists recent
+    videos (pinned ones first, so take the biggest ID = newest). Returns
+    None if it fails; caller falls back to the profile link.
+    """
+    req = urllib.request.Request(
+        f"https://www.tiktok.com/embed/@{handle}",
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                               "AppleWebKit/537.36 Chrome/131 Safari/537.36",
+                 "Accept-Language": "en-US"})
+    html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
+    ids = re.findall(r"/video/(\d{15,})", html)
+    if not ids:
+        return None
+    newest = max(ids, key=int)
+    return f"https://www.tiktok.com/@{handle}/video/{newest}"
+
+
+@tasks.loop(seconds=POST_POLL_SECONDS)
+async def post_watch_loop():
+    """New-post alerts (@everyone) for the everyone-ping handles only."""
+    guild = discord.utils.get(bot.guilds, name=GUILD_NAME) if GUILD_NAME else (bot.guilds[0] if bot.guilds else None)
+    if guild is None:
+        return
+    channel = find_channel(guild, LIVE_CHANNEL_ENDSWITH)
+    if channel is None:
+        return
+    watched = {h for h in handles.values() if h.lower() in EVERYONE_PING_HANDLES}
+    watched |= EVERYONE_PING_HANDLES
+    for handle in sorted(watched):
+        try:
+            count = await asyncio.to_thread(fetch_video_count, handle)
+        except Exception as e:
+            print(f"[tiktok] post check failed for {handle}: {e}")
+            continue
+        if count is None:
+            continue
+        old = post_video_counts.get(handle)
+        if old is None:
+            post_video_counts[handle] = count  # baseline; no alert for old videos
+            print(f"[tiktok] post baseline for {handle}: {count} videos")
+            continue
+        if count > old:
+            try:
+                link = None
+                try:
+                    link = await asyncio.to_thread(fetch_latest_video_url, handle)
+                except Exception as e:
+                    print(f"[tiktok] latest-video lookup failed for {handle}: {e}")
+                await channel.send(
+                    f"@everyone 🎬 @{handle} just posted a **new TikTok** — go show it some love!\n"
+                    f"{link or f'https://www.tiktok.com/@{handle}'}",
+                    allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False),
+                )
+                post_video_counts[handle] = count
+                print(f"[tiktok] POST alert posted for {handle} ({old} -> {count})")
+            except Exception as e:
+                print(f"[tiktok] failed to post alert for {handle}: {e}")
+        elif count != old:
+            post_video_counts[handle] = count  # videos deleted; just resync
+
+
 # ---------------------------------------------------------------- commands --
 
 @bot.event
@@ -322,6 +412,7 @@ COMMANDS_MARKER = "STRAWBERRY_MINION_COMMANDS"
 COMMANDS_TEXT = (
     "🍓 **STRAWBERRY MINION COMMANDS**\n\n"
     "`!addtiktok @Handle` — watch a TikTok and post in #tiktok when it goes live\n"
+    "🍓 @hadesgamingx lives AND new posts ping @everyone in #tiktok, with a direct link\n"
     "`!removetiktok` — stop watching your TikTok (Moderator: `!removetiktok @Handle` removes anyone)\n"
     "`!tiktoklist` — see who's being watched\n\n"
     "📌 Don't delete her TikTok watch list message — that's her memory.\n"
@@ -338,6 +429,8 @@ async def ensure_commands_post(guild):
             return
         async for msg in channel.history(limit=50):
             if msg.author == bot.user and COMMANDS_MARKER in msg.content:
+                if msg.content != COMMANDS_TEXT:
+                    await msg.edit(content=COMMANDS_TEXT)
                 return
         await channel.send(COMMANDS_TEXT)
         print(f"[commands] posted commands list in #{channel.name}")

@@ -6,5 +6,6 @@
   "tiktok_poll_seconds": 30,
   "everyone_ping_handles": [
     "hadesgamingx"
-  ]
+  ],
+  "post_poll_seconds": 300
 }
