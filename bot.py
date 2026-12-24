@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""
+TikTok Live Notifications bot — copied from the JARVIS bot, TikTok part only.
+
+Features:
+  - Members register their TikTok with:  !addtiktok @YourHandle
+  - !removetiktok removes your own; staff: !removetiktok @Handle removes anyone.
+  - !tiktoklist shows who is being watched.
+  - Checks every 3 minutes; when someone goes live it posts a no-ping alert
+    with the live link in the going-live channel. One alert per live
+    (30-minute cooldown + flap guard so repeats don't spam).
+  - The watch list is stored in a pinned do-not-delete bot message in the
+    private #bot-commands channel, so it survives restarts.
+  - Uses the unofficial TikTokLive library; a failed check is skipped,
+    never posted as a false alert.
+
+Token comes from the DISCORD_TOKEN environment variable. Never put it in code.
+Server/channels are found by NAME from config.json, so no IDs to hard-code.
+"""
+
+import asyncio
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+import discord
+from discord.ext import tasks
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+HANDLES_PATH = BASE_DIR / "data" / "tiktok_handles.json"
+
+# ---------------------------------------------------------------- config ----
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+def save_json(path, data):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+CONFIG = load_json(CONFIG_PATH, {})
+
+GUILD_NAME = CONFIG.get("guild_name", "")
+LIVE_CHANNEL_ENDSWITH = CONFIG.get("live_channel_endswith", "going-live-now")
+COMMANDS_CHANNEL_ENDSWITH = CONFIG.get("commands_channel_endswith", "bot-commands")
+STAFF_ROLE_NAME = CONFIG.get("staff_role_name", "Lab Mods")
+TIKTOK_POLL_SECONDS = int(CONFIG.get("tiktok_poll_seconds", 180))
+
+# ------------------------------------------------------------------ bot -----
+
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+
+bot = discord.Client(intents=intents)
+
+handles = load_json(HANDLES_PATH, {})      # {"discord_user_id": "tiktok_handle"}
+live_now = set()                           # handles currently known to be live
+last_alert_at = {}                         # handle -> epoch of last alert (anti-spam)
+offline_streak = {}                        # handle -> consecutive not-live checks
+ALERT_COOLDOWN_SECONDS = 1800              # min 30 min between alerts per handle
+
+
+def find_channel(guild, name_endswith):
+    for ch in guild.text_channels:
+        if ch.name.endswith(name_endswith):
+            return ch
+    return None
+
+
+@bot.event
+async def on_ready():
+    print(f"[bot] logged in as {bot.user} ({bot.user.id})", flush=True)
+    for guild in bot.guilds:
+        print(f"[bot] in server: {guild.name} ({guild.id})", flush=True)
+        if not GUILD_NAME or guild.name == GUILD_NAME:
+            await load_handles_from_discord(guild)
+    if not tiktok_watch_loop.is_running():
+        tiktok_watch_loop.start()
+
+
+# ------------------------------------------- persistent handle storage ----
+# The watched-handle list lives in a bot message in the private
+# #bot-commands channel (the "fridge note"), so it survives restarts on
+# hosts with ephemeral disks (Render free). The local JSON file is only a
+# cache/fallback.
+
+HANDLES_MARKER = "TIKTOK_HANDLES_DO_NOT_DELETE"
+_handles_msg_id = None
+
+
+def _handles_note_text():
+    return ("📌 **TikTok watch list** (the bot reads this on startup — "
+            "don't delete this message)\n"
+            f"`{HANDLES_MARKER}`\n```json\n{json.dumps(handles)}\n```")
+
+
+async def _find_handles_message(guild):
+    global _handles_msg_id
+    channel = find_channel(guild, COMMANDS_CHANNEL_ENDSWITH)
+    if channel is None:
+        return None, None
+    if _handles_msg_id:
+        try:
+            return channel, await channel.fetch_message(_handles_msg_id)
+        except Exception:
+            _handles_msg_id = None
+    async for msg in channel.history(limit=50):
+        if msg.author == bot.user and HANDLES_MARKER in msg.content:
+            _handles_msg_id = msg.id
+            return channel, msg
+    return channel, None
+
+
+async def load_handles_from_discord(guild):
+    """Merge the fridge-note list into memory on startup."""
+    try:
+        channel, msg = await _find_handles_message(guild)
+        if msg is None:
+            if handles:
+                await save_handles_to_discord(guild)
+            return
+        m = re.search(r"```json\s*(\{.*?\})\s*```", msg.content, re.S)
+        if m:
+            stored = json.loads(m.group(1))
+            if isinstance(stored, dict):
+                handles.update({str(k): str(v) for k, v in stored.items()})
+                save_json(HANDLES_PATH, handles)
+                print(f"[tiktok] loaded {len(handles)} handle(s) from Discord note")
+    except Exception as e:
+        print(f"[tiktok] could not load handles from Discord: {e}")
+
+
+async def save_handles_to_discord(guild):
+    """Write the current list to the fridge note (create it if needed)."""
+    global _handles_msg_id
+    try:
+        channel, msg = await _find_handles_message(guild)
+        if channel is None:
+            print("[tiktok] bot-commands channel not found; list kept in file only")
+            return
+        if msg is None:
+            msg = await channel.send(_handles_note_text())
+            _handles_msg_id = msg.id
+            try:
+                await msg.pin()
+            except Exception:
+                pass
+        else:
+            await msg.edit(content=_handles_note_text())
+    except Exception as e:
+        print(f"[tiktok] could not save handles to Discord: {e}")
+
+
+
+# -------------------------------------------------- tiktok live watching ----
+
+try:
+    from TikTokLive import TikTokLiveClient
+    TIKTOK_AVAILABLE = True
+except Exception as e:
+    print(f"[tiktok] TikTokLive not available ({e}); live notifications disabled")
+    TIKTOK_AVAILABLE = False
+
+
+def _make_tiktok_client(handle):
+    """Create a TikTokLiveClient with the no_proxy env vars scrubbed.
+
+    Some hosts (including this bot's test environment) set NO_PROXY with a
+    bracketed IPv6 entry that httpx cannot parse, which makes client
+    construction throw. httpx reads those variables only when the client is
+    created, so scrub just NO_PROXY/no_proxy for the construction and
+    restore them right after. The real http proxies stay in place.
+    """
+    proxy_keys = [k for k in os.environ if k.lower() == "no_proxy"]
+    saved = {k: os.environ.pop(k) for k in proxy_keys}
+    try:
+        return TikTokLiveClient(unique_id=handle)
+    finally:
+        os.environ.update(saved)
+
+
+async def check_handle_live(handle):
+    """Return True/False if the handle is live, or None if the check failed."""
+    if not TIKTOK_AVAILABLE:
+        return None
+    try:
+        client = _make_tiktok_client(handle)
+        is_live = client.is_live()
+        if asyncio.iscoroutine(is_live):
+            is_live = await is_live
+        return bool(is_live)
+    except Exception as e:
+        print(f"[tiktok] check failed for {handle}: {e}")
+        return None
+
+
+@tasks.loop(seconds=TIKTOK_POLL_SECONDS)
+async def tiktok_watch_loop():
+    guild = discord.utils.get(bot.guilds, name=GUILD_NAME) if GUILD_NAME else (bot.guilds[0] if bot.guilds else None)
+    if guild is None or not handles:
+        return
+    channel = find_channel(guild, LIVE_CHANNEL_ENDSWITH)
+    if channel is None:
+        return
+    for user_id, handle in list(handles.items()):
+        result = await check_handle_live(handle)
+        if result is None:
+            continue
+        if result:
+            offline_streak[handle] = 0
+            if handle in live_now:
+                continue
+            if time.time() - last_alert_at.get(handle, 0) < ALERT_COOLDOWN_SECONDS:
+                live_now.add(handle)  # already alerted recently; don't spam
+                continue
+            who = f"@{handle}"  # plain username, never ping anyone
+            try:
+                await channel.send(
+                    f"🚀 {who} is **LIVE on TikTok** right now — go tap the screen and share!\n"
+                    f"https://www.tiktok.com/@{handle}/live",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                live_now.add(handle)
+                last_alert_at[handle] = time.time()
+                print(f"[tiktok] LIVE alert posted for {handle}")
+            except Exception as e:
+                print(f"[tiktok] failed to post live alert for {handle}: {e}")
+        elif handle in live_now:
+            # TikTok checks flap; require 3 not-live checks in a row
+            # before treating the live as over, so one bad check
+            # doesn't trigger a repeat alert.
+            offline_streak[handle] = offline_streak.get(handle, 0) + 1
+            if offline_streak[handle] >= 3:
+                live_now.discard(handle)
+                offline_streak[handle] = 0
+                print(f"[tiktok] {handle} is no longer live")
+
+
+
+# ---------------------------------------------------------------- commands --
+
+@bot.event
+async def on_message(message):
+    if message.author.bot:
+        return
+    content = message.content.strip()
+
+    if content.lower().startswith("!addtiktok"):
+        parts = content.split()
+        if len(parts) != 2:
+            await message.reply("Usage: `!addtiktok @YourTikTokHandle`")
+            return
+        handle = parts[1].lstrip("@").strip()
+        handles[str(message.author.id)] = handle
+        save_json(HANDLES_PATH, handles)
+        if message.guild:
+            await save_handles_to_discord(message.guild)
+        await message.reply(
+            f"✅ Got it — I'll watch **@{handle}** and post in the going-live channel when you start a TikTok Live."
+        )
+        print(f"[tiktok] registered {message.author} -> @{handle}")
+
+    elif content.lower().startswith("!removetiktok"):
+        parts = content.split()
+        if len(parts) == 2:
+            # !removetiktok @handle — staff can remove anyone by handle.
+            target = parts[1].lstrip("@").strip().lower()
+            member = message.author
+            is_staff = (
+                message.guild and (
+                    member.id == message.guild.owner_id
+                    or member.guild_permissions.administrator
+                    or discord.utils.get(member.roles, name=STAFF_ROLE_NAME) is not None
+                )
+            )
+            removed = [uid for uid, h in handles.items() if h.lower() == target]
+            if removed and (is_staff or str(message.author.id) in removed):
+                for uid in removed:
+                    handles.pop(uid, None)
+                live_now.discard(target)
+                save_json(HANDLES_PATH, handles)
+                if message.guild:
+                    await save_handles_to_discord(message.guild)
+                await message.reply(f"✅ Removed **@{target}** — I won't watch that TikTok anymore.")
+            elif removed:
+                await message.reply("Only staff can remove someone else's TikTok. Use `!removetiktok` with nothing after it to remove your own.")
+            else:
+                await message.reply(f"**@{target}** isn't on the watch list.")
+        elif handles.pop(str(message.author.id), None):
+            save_json(HANDLES_PATH, handles)
+            if message.guild:
+                await save_handles_to_discord(message.guild)
+            await message.reply("✅ Removed — I won't watch your TikTok anymore.")
+        else:
+            await message.reply("You don't have a TikTok handle registered.")
+
+    elif content.lower().startswith("!tiktoklist"):
+        if not handles:
+            await message.reply("Nobody has registered a TikTok handle yet. Use `!addtiktok @YourHandle`.")
+            return
+        lines = []
+        for uid, h in handles.items():
+            member = message.guild.get_member(int(uid))
+            name = member.display_name if member else uid
+            lines.append(f"• {name} → @{h}")
+        await message.reply("**Watched TikTok handles:**\n" + "\n".join(lines))
+
+
+
+# ------------------------------------------------------------- keep-alive ---
+# Free web hosts (Render) require the service to listen on $PORT and will
+# sleep it when idle; an external pinger (e.g. UptimeRobot) hitting this
+# tiny HTTP endpoint keeps the bot awake. Only starts when PORT is set, so
+# local/PC runs are unaffected.
+
+def _start_keep_alive():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"TikTok Live bot is running.")
+
+        def log_message(self, *args):
+            pass
+
+    port = int(os.environ["PORT"])
+    server = HTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"[keep-alive] listening on port {port}")
+
+
+def main():
+    token = os.environ.get("DISCORD_TOKEN")
+    if not token:
+        raise SystemExit("DISCORD_TOKEN environment variable is not set.")
+    if os.environ.get("PORT"):
+        _start_keep_alive()
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    main()
