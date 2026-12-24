@@ -267,7 +267,7 @@ async def on_message(message):
         if message.guild:
             await save_handles_to_discord(message.guild)
         await message.reply(
-            f"✅ Got it — I'll watch **@{handle}** and post in the going-live channel when you start a TikTok Live."
+            f"✅ Got it — I'll watch **@{handle}** and post in #{LIVE_CHANNEL_ENDSWITH} when you start a TikTok Live."
         )
         print(f"[tiktok] registered {message.author} -> @{handle}")
 
