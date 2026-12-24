@@ -6,7 +6,7 @@ Features:
   - Members register their TikTok with:  !addtiktok @YourHandle
   - !removetiktok removes your own; staff: !removetiktok @Handle removes anyone.
   - !tiktoklist shows who is being watched.
-  - Checks every 3 minutes; when someone goes live it posts an @everyone alert
+  - Checks every 3 minutes; when someone goes live it posts an alert (@everyone only for handles in everyone_ping_handles)
     with the live link in the going-live channel. One alert per live
     (30-minute cooldown + flap guard so repeats don't spam).
   - The watch list is stored in a pinned do-not-delete bot message in the
@@ -50,6 +50,8 @@ GUILD_NAME = CONFIG.get("guild_name", "")
 LIVE_CHANNEL_ENDSWITH = CONFIG.get("live_channel_endswith", "going-live-now")
 COMMANDS_CHANNEL_ENDSWITH = CONFIG.get("commands_channel_endswith", "bot-commands")
 STAFF_ROLE_NAME = CONFIG.get("staff_role_name", "Lab Mods")
+# Only these handles ping @everyone; everyone else posts quietly.
+EVERYONE_PING_HANDLES = {h.lower().lstrip("@") for h in CONFIG.get("everyone_ping_handles", [])}
 TIKTOK_POLL_SECONDS = int(CONFIG.get("tiktok_poll_seconds", 180))
 
 # ------------------------------------------------------------------ bot -----
@@ -220,12 +222,13 @@ async def tiktok_watch_loop():
             if time.time() - last_alert_at.get(handle, 0) < ALERT_COOLDOWN_SECONDS:
                 live_now.add(handle)  # already alerted recently; don't spam
                 continue
-            who = f"@{handle}"  # plain username; @everyone does the pinging
+            who = f"@{handle}"  # plain username, never pings that person
+            ping = handle.lower() in EVERYONE_PING_HANDLES
             try:
                 await channel.send(
-                    f"@everyone 🚀 {who} is **LIVE on TikTok** right now — go tap the screen and share!\n"
+                    f"{'@everyone ' if ping else ''}🚀 {who} is **LIVE on TikTok** right now — go tap the screen and share!\n"
                     f"https://www.tiktok.com/@{handle}/live",
-                    allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False),
+                    allowed_mentions=discord.AllowedMentions(everyone=ping, users=False, roles=False),
                 )
                 live_now.add(handle)
                 last_alert_at[handle] = time.time()

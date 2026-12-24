@@ -3,5 +3,8 @@
   "live_channel_endswith": "tiktok",
   "commands_channel_endswith": "bot-commands",
   "staff_role_name": "Moderator",
-  "tiktok_poll_seconds": 180
+  "tiktok_poll_seconds": 180,
+  "everyone_ping_handles": [
+    "hadesgamingx"
+  ]
 }
