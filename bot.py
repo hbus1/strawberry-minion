@@ -70,7 +70,8 @@ live_now = set()                           # handles currently known to be live
 last_alert_at = {}                         # handle -> epoch of last alert (anti-spam)
 offline_streak = {}                        # handle -> consecutive not-live checks
 post_video_counts = {}                     # handle -> last seen video count (post alerts)
-ALERT_COOLDOWN_SECONDS = 1800              # min 30 min between alerts per handle
+ALERT_COOLDOWN_SECONDS = 600               # min 10 min between alerts per handle
+last_room_id = {}                          # handle -> room id of current live
 
 
 def find_channel(guild, name_endswith):
@@ -198,16 +199,16 @@ def _make_tiktok_client(handle):
 async def check_handle_live(handle):
     """Return True/False if the handle is live, or None if the check failed."""
     if not TIKTOK_AVAILABLE:
-        return None
+        return None, ""
     try:
         client = _make_tiktok_client(handle)
         is_live = client.is_live()
         if asyncio.iscoroutine(is_live):
             is_live = await is_live
-        return bool(is_live)
+        return bool(is_live), str(getattr(client, "room_id", "") or "")
     except Exception as e:
         print(f"[tiktok] check failed for {handle}: {e}")
-        return None
+        return None, ""
 
 
 @tasks.loop(seconds=TIKTOK_POLL_SECONDS)
@@ -219,14 +220,20 @@ async def tiktok_watch_loop():
     if channel is None:
         return
     for user_id, handle in list(handles.items()):
-        result = await check_handle_live(handle)
+        result, room_id = await check_handle_live(handle)
         if result is None:
             continue
         if result:
             offline_streak[handle] = 0
-            if handle in live_now:
+            # A new room id means he ended and restarted: that is a new
+            # live and should post again, cooldown or not (2026-12-26).
+            restarted = bool(room_id and last_room_id.get(handle)
+                             and room_id != last_room_id[handle])
+            if room_id:
+                last_room_id[handle] = room_id
+            if handle in live_now and not restarted:
                 continue
-            if time.time() - last_alert_at.get(handle, 0) < ALERT_COOLDOWN_SECONDS:
+            if not restarted and time.time() - last_alert_at.get(handle, 0) < ALERT_COOLDOWN_SECONDS:
                 live_now.add(handle)  # already alerted recently; don't spam
                 continue
             who = f"@{handle}"  # plain username, never pings that person
@@ -243,11 +250,11 @@ async def tiktok_watch_loop():
             except Exception as e:
                 print(f"[tiktok] failed to post live alert for {handle}: {e}")
         elif handle in live_now:
-            # TikTok checks flap; require ~9 min of not-live checks in a row
+            # TikTok checks flap; require ~3 min of not-live checks in a row
             # before treating the live as over, so one bad check
             # doesn't trigger a repeat alert.
             offline_streak[handle] = offline_streak.get(handle, 0) + 1
-            if offline_streak[handle] >= 18:
+            if offline_streak[handle] >= 6:
                 live_now.discard(handle)
                 offline_streak[handle] = 0
                 print(f"[tiktok] {handle} is no longer live")
