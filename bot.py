@@ -505,11 +505,12 @@ def main():
         # Discord rate-limited the login (seen 2026-12-29). Crashing here
         # makes Render restart us every minute or so, and every restart
         # pokes Discord again, which keeps the block alive. Instead stay
-        # up quietly (keep-alive still answers) for 10 minutes, then exit
-        # so Render restarts us for one fresh try.
-        print("[bot] Discord 429 at login; waiting 10 minutes before exit "
+        # up quietly (keep-alive still answers) for 30 minutes, then exit
+        # so Render restarts us for one fresh try. (10 min was not enough
+        # on 2026-12-29; block lasted hours, so wait longer between tries.)
+        print("[bot] Discord 429 at login; waiting 30 minutes before exit "
               "so we stop poking it")
-        time.sleep(600)
+        time.sleep(1800)
         raise SystemExit("Discord 429 cooldown done; restarting for one retry")
 
 
