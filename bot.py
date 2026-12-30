@@ -288,17 +288,34 @@ def fetch_latest_video_url(handle):
     videos (pinned ones first, so take the biggest ID = newest). Returns
     None if it fails; caller falls back to the profile link.
     """
-    req = urllib.request.Request(
-        f"https://www.tiktok.com/embed/@{handle}",
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                               "AppleWebKit/537.36 Chrome/131 Safari/537.36",
-                 "Accept-Language": "en-US"})
-    html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
-    ids = re.findall(r"/video/(\d{15,})", html)
-    if not ids:
-        return None
-    newest = max(ids, key=int)
-    return f"https://www.tiktok.com/@{handle}/video/{newest}"
+    # TikTok sometimes 429s the embed page (seen 2026-12-29 on Pingy
+    # Detail: a post alert fell back to the profile link). This only runs
+    # when a new post is detected, so retrying a few times with a pause
+    # and a different user-agent is cheap and keeps the direct link.
+    user_agents = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/131 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    ]
+    for attempt in range(4):
+        if attempt:
+            time.sleep(2 * attempt)
+        req = urllib.request.Request(
+            f"https://www.tiktok.com/embed/@{handle}",
+            headers={"User-Agent": user_agents[attempt % len(user_agents)],
+                     "Accept-Language": "en-US"})
+        try:
+            html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
+        except Exception as e:
+            print(f"[tiktok] embed lookup attempt {attempt + 1} failed for {handle}: {e}")
+            continue
+        ids = re.findall(r"/video/(\d{15,})", html)
+        if ids:
+            newest = max(ids, key=int)
+            return f"https://www.tiktok.com/@{handle}/video/{newest}"
+        print(f"[tiktok] embed lookup attempt {attempt + 1} found no videos for {handle}")
+    return None
 
 
 @tasks.loop(seconds=POST_POLL_SECONDS)
