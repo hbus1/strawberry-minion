@@ -81,6 +81,30 @@ def find_channel(guild, name_endswith):
     return None
 
 
+
+# --- Discord 429 backoff (2026-12-31) ---
+# Render free shares an egress IP; Discord global-rate-limits it, so all
+# three bots get 429s untouched. On any 429, go quiet 30 min: no replies,
+# no alerts, no poking Discord, instead of feeding the block.
+DISCORD_COOLDOWN_UNTIL = 0.0
+
+def _in_cooldown():
+    return time.time() < DISCORD_COOLDOWN_UNTIL
+
+def _note_429(where):
+    global DISCORD_COOLDOWN_UNTIL
+    DISCORD_COOLDOWN_UNTIL = time.time() + 1800
+    print(f"[bot] Discord 429 in {where}; quiet for 30 minutes", flush=True)
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    import sys
+    exc = sys.exc_info()[1]
+    if isinstance(exc, discord.HTTPException) and exc.status == 429:
+        _note_429(event)
+        return
+    raise exc
+
 @bot.event
 async def on_ready():
     print(f"[bot] logged in as {bot.user} ({bot.user.id})", flush=True)
@@ -213,6 +237,8 @@ async def check_handle_live(handle):
 
 @tasks.loop(seconds=TIKTOK_POLL_SECONDS)
 async def tiktok_watch_loop():
+    if _in_cooldown():
+        return
     guild = discord.utils.get(bot.guilds, name=GUILD_NAME) if GUILD_NAME else (bot.guilds[0] if bot.guilds else None)
     if guild is None or not handles:
         return
@@ -320,6 +346,8 @@ def fetch_latest_video_url(handle):
 
 @tasks.loop(seconds=POST_POLL_SECONDS)
 async def post_watch_loop():
+    if _in_cooldown():
+        return
     """New-post alerts (@everyone) for the everyone-ping handles only."""
     guild = discord.utils.get(bot.guilds, name=GUILD_NAME) if GUILD_NAME else (bot.guilds[0] if bot.guilds else None)
     if guild is None:
@@ -367,6 +395,8 @@ async def post_watch_loop():
 @bot.event
 async def on_message(message):
     if message.author.bot:
+        return
+    if _in_cooldown():
         return
     content = message.content.strip()
 
@@ -461,6 +491,21 @@ async def ensure_commands_post(guild):
     except Exception as e:
         print(f"[commands] could not post commands list: {e}")
 
+
+
+async def _loop_429_handler(exc):
+    if isinstance(exc, discord.HTTPException) and exc.status == 429:
+        _note_429('watch loop')
+        return
+    raise exc
+
+@tiktok_watch_loop.error
+async def _tiktok_watch_loop_error(exc):
+    await _loop_429_handler(exc)
+
+@post_watch_loop.error
+async def _post_watch_loop_error(exc):
+    await _loop_429_handler(exc)
 
 # ------------------------------------------------------------- keep-alive ---
 # Free web hosts (Render) require the service to listen on $PORT and will
